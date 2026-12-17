@@ -1,0 +1,123 @@
+name: Netflix - Build IPA 3106
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - 3106
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+
+      - name: Localizar proyecto
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          base = Path.cwd()
+
+          projects = [
+              p.parent.resolve()
+              for p in base.rglob("project.pbxproj")
+              if p.parent.name == "ThreeOneOSSix.xcodeproj"
+              and (p.parent.parent / "ThreeOneOSSix" / "Info.plist").is_file()
+          ]
+
+          if not projects:
+              raise SystemExit("ERROR: No se encontró ThreeOneOSSix.xcodeproj")
+
+          project = projects[0]
+          root = project.parent
+
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              f.write(f"ROOT={root}\n")
+              f.write(f"XCODEPROJ={project}\n")
+
+          print("Proyecto:", project)
+          PY
+
+      - name: Preparar biblioteca
+        working-directory: ${{ env.ROOT }}
+        run: |
+          sh scripts/descargar_idevice.sh
+
+      - name: Comprobar esquema
+        run: |
+          xcodebuild -version
+          xcodebuild -list -project "$XCODEPROJ"
+
+          xcodebuild -list -json -project "$XCODEPROJ" > schemes.json
+
+          python3 -c '
+          import json
+          d=json.load(open("schemes.json"))
+          s=d["project"]["schemes"]
+          assert "3106" in s, f"Esquema 3106 no encontrado: {s}"
+          print("Esquema 3106 correcto")
+          '
+
+      - name: Compilar iPhone
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/diagnostico"
+
+          xcodebuild \
+            -project "$XCODEPROJ" \
+            -scheme 3106 \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            -resultBundlePath "$RUNNER_TEMP/diagnostico/build.xcresult" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee "$RUNNER_TEMP/diagnostico/build.log"
+
+      - name: Crear IPA
+        shell: bash
+        run: |
+          APP=$(find "$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos" \
+            -maxdepth 1 -name "*.app" -print -quit)
+
+          if [ -z "$APP" ]; then
+            echo "ERROR: No se encontró la aplicación"
+            exit 1
+          fi
+
+          VERSION=$(/usr/libexec/PlistBuddy \
+            -c "Print :CFBundleShortVersionString" "$APP/Info.plist")
+
+          mkdir -p "$RUNNER_TEMP/ipa/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/ipa/Payload/"
+
+          cd "$RUNNER_TEMP/ipa"
+          zip -qry "Netflix-3106-${VERSION}.ipa" Payload
+          unzip -t "Netflix-3106-${VERSION}.ipa"
+
+      - name: Subir IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Netflix-3106-IPA
+          path: ${{ runner.temp }}/ipa/*.ipa
+          if-no-files-found: error
+
+      - name: Guardar errores de compilación
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: diagnostico-3106
+          path: ${{ runner.temp }}/diagnostico/
+          if-no-files-found: ignore
